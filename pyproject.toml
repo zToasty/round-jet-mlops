@@ -1,0 +1,58 @@
+[project]
+name = "round-jet-mlops"
+version = "0.1.0"
+description = "MLOps pipeline for reconstructing round free jet velocity profiles from PIV measurements"
+readme = "README.md"
+authors = [
+    { name = "g.karateev", email = "g.karateev@g.nsu.ru" }
+]
+requires-python = "==3.12.*"
+dependencies = [
+    "lightning>=2.6.6",
+    "mlflow>=3.0",
+    "hydra-core>=1.3",
+    "dvc>=3.0",
+    "numpy>=2.0",
+    "pandas>=2.0",
+    "matplotlib>=3.10",
+]
+
+[project.optional-dependencies]
+cpu = [
+    "torch==2.15.0",
+]
+gpu = [
+    "torch==2.15.0",
+]
+
+[project.scripts]
+round-jet-mlops = "round_jet_mlops:main"
+
+[build-system]
+requires = ["uv_build>=0.12.23,<0.13.0"]
+build-backend = "uv_build"
+
+[tool.uv]
+# `cpu` and `gpu` are mutually exclusive: they install different torch builds.
+conflicts = [
+    [
+        { extra = "cpu" },
+        { extra = "gpu" },
+    ],
+]
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", extra = "cpu" },
+    { index = "pytorch-cu134", extra = "gpu" },
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cu134"
+url = "https://download.pytorch.org/whl/cu134"
+explicit = true
