@@ -5,7 +5,9 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
+from lightning.pytorch import LightningDataModule
 from omegaconf import DictConfig
+from torch.utils.data import DataLoader, Dataset
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
@@ -217,3 +219,121 @@ def compute_loss_scales(
             scales[re][name] = variance
 
     return scales
+
+
+class _FullBatchDataset(Dataset[dict[int, dict[str, torch.Tensor]]]):
+    """Повторяет один полный батч без перемешивания и изменения состава."""
+
+    def __init__(
+        self,
+        batch: dict[int, dict[str, torch.Tensor]],
+        length: int,
+    ) -> None:
+        if length <= 0:
+            raise ValueError("length must be positive")
+
+        self._batch = batch
+        self._length = length
+
+    def __len__(self) -> int:
+        return self._length
+
+    def __getitem__(self, index: int) -> dict[int, dict[str, torch.Tensor]]:
+        return self._batch
+
+
+class JetDataModule(LightningDataModule):
+    """LightningDataModule с полнобатчевой подачей данных по числам Рейнольдса.
+
+    Один батч содержит все точки соответствующей выборки, сгруппированные
+    по Re. Перемешивание отсутствует, поэтому относительный вклад режимов
+    и один шаг оптимизатора совпадают с исходной реализацией.
+
+    Args:
+        cfg: Конфигурация экспериментальных данных.
+        steps_per_epoch: Количество полных батчей в одной эпохе.
+    """
+
+    def __init__(
+        self,
+        cfg: DictConfig,
+        steps_per_epoch: int = 1,
+    ) -> None:
+        super().__init__()
+
+        if steps_per_epoch <= 0:
+            raise ValueError("steps_per_epoch must be positive")
+
+        self.cfg = cfg
+        self.steps_per_epoch = steps_per_epoch
+
+        self._train_data: dict[int, dict[str, torch.Tensor]] | None = None
+        self._val_data: dict[int, dict[str, torch.Tensor]] | None = None
+        self._scales: dict[int, dict[str, torch.Tensor]] | None = None
+
+    def setup(self, stage: str | None = None) -> None:
+        """Загружает данные один раз и вычисляет дисперсии только по train."""
+        if self._train_data is not None and self._val_data is not None and self._scales is not None:
+            return
+
+        df = load_data(self.cfg)
+        train_df, val_df = split_data(df, self.cfg)
+
+        train_df = normalize_data(train_df, self.cfg)
+        val_df = normalize_data(val_df, self.cfg)
+
+        self._train_data = prepare_tensors(train_df, dtype=torch.float64, device="cpu")
+        self._val_data = prepare_tensors(val_df, dtype=torch.float64, device="cpu")
+        self._scales = compute_loss_scales(self._train_data)
+
+    def _ensure_setup(self) -> None:
+        """Гарантирует, что данные и масштабы уже подготовлены."""
+        if self._train_data is None or self._val_data is None or self._scales is None:
+            self.setup()
+
+    @property
+    def train_batch(self) -> dict[int, dict[str, torch.Tensor]]:
+        """Возвращает полный обучающий батч, сгруппированный по Re."""
+        self._ensure_setup()
+        if self._train_data is None:
+            raise RuntimeError("Training data is not initialized")
+        return self._train_data
+
+    @property
+    def val_batch(self) -> dict[int, dict[str, torch.Tensor]]:
+        """Возвращает полный проверочный батч, сгруппированный по Re."""
+        self._ensure_setup()
+        if self._val_data is None:
+            raise RuntimeError("Validation data is not initialized")
+        return self._val_data
+
+    @property
+    def scales(self) -> dict[int, dict[str, torch.Tensor]]:
+        """Возвращает дисперсии целевых величин, вычисленные по train."""
+        self._ensure_setup()
+        if self._scales is None:
+            raise RuntimeError("Loss scales are not initialized")
+        return self._scales
+
+    @property
+    def reynolds(self) -> tuple[int, ...]:
+        """Возвращает числа Рейнольдса в порядке группировки."""
+        return tuple(self.train_batch.keys())
+
+    def train_dataloader(self) -> DataLoader:
+        """Создаёт DataLoader с полным обучающим батчем на каждый шаг."""
+        return DataLoader(
+            _FullBatchDataset(self.train_batch, length=self.steps_per_epoch),
+            batch_size=None,
+            shuffle=False,
+            num_workers=0,
+        )
+
+    def val_dataloader(self) -> DataLoader:
+        """Создаёт DataLoader с полным проверочным батчем."""
+        return DataLoader(
+            _FullBatchDataset(self.val_batch, length=1),
+            batch_size=None,
+            shuffle=False,
+            num_workers=0,
+        )

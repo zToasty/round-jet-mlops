@@ -4,8 +4,10 @@ learning_rate: 0.001
 n_steps: 20000
 optimizer: adam
 
+precision: "64-true"
+accelerator: auto
+devices: 1
 dtype: float64
-device: cpu
 
 log_every: 100
 

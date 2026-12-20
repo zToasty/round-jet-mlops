@@ -1,9 +1,15 @@
 """Многозадачная полносвязная модель MultiTaskJetMLP."""
 
+from collections.abc import Mapping
+from typing import Any
+
+import lightning.pytorch as pl
 import torch
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 from torch import nn
 from torch.nn import functional as F
+
+from round_jet_mlops.losses import compute_loss
 
 
 def get_activation(name: str) -> nn.Module:
@@ -284,3 +290,221 @@ class MultiTaskJetMLP(nn.Module):
                 outputs["rms"] = F.softplus(prediction[:, offset : offset + 2])
 
         return outputs
+
+
+def _to_plain_dict(
+    cfg: DictConfig | Mapping[str, Any],
+) -> dict[str, Any]:
+    """Преобразует конфигурацию в обычный словарь для сохранения в checkpoint."""
+    if isinstance(cfg, DictConfig):
+        container = OmegaConf.to_container(cfg, resolve=True)
+        if not isinstance(container, dict):
+            raise TypeError("Expected mapping configuration")
+        return container
+    return dict(cfg)
+
+
+def _resolve_dtype(dtype: str | torch.dtype) -> torch.dtype:
+    """Преобразует строковое имя dtype в объект ``torch.dtype``."""
+    if isinstance(dtype, torch.dtype):
+        return dtype
+
+    resolved = getattr(torch, dtype, None)
+    if not isinstance(resolved, torch.dtype):
+        raise ValueError(f"Unknown dtype: {dtype}")
+    return resolved
+
+
+class MultiTaskLitModule(pl.LightningModule):
+    """LightningModule для обучения MultiTaskJetMLP с полнобатчевым loss.
+
+    Args:
+        model_cfg: Конфигурация архитектуры MultiTaskJetMLP.
+        loss_cfg: Конфигурация многозадачной функции потерь.
+        scales: Дисперсии целевых величин по train для каждого Re.
+        reynolds: Порядок чисел Рейнольдса при восстановлении из checkpoint.
+        experiment_cfg: Полная конфигурация эксперимента для checkpoint.
+        dtype: Строковое имя dtype модели (по умолчанию ``float64``).
+        optimizer: Название оптимизатора (``adam`` или ``adamw``).
+        learning_rate: Скорость обучения.
+        weight_decay: Weight decay для ``adamw``.
+    """
+
+    def __init__(
+        self,
+        model_cfg: DictConfig | Mapping[str, Any],
+        loss_cfg: DictConfig | Mapping[str, Any],
+        scales: dict[int, dict[str, torch.Tensor]] | None = None,
+        reynolds: list[int] | None = None,
+        experiment_cfg: Mapping[str, Any] | None = None,
+        dtype: str = "float64",
+        optimizer: str = "adam",
+        learning_rate: float = 0.001,
+        weight_decay: float = 0.01,
+    ) -> None:
+        super().__init__()
+
+        self.model_cfg = _to_plain_dict(model_cfg)
+        self.loss_cfg = _to_plain_dict(loss_cfg)
+        self.experiment_cfg = _to_plain_dict(experiment_cfg) if experiment_cfg is not None else None
+        self.dtype_name = dtype
+        self.optimizer_name = str(optimizer).lower()
+        self.learning_rate = float(learning_rate)
+        self.weight_decay = float(weight_decay)
+
+        torch_dtype = _resolve_dtype(dtype)
+
+        if scales is not None:
+            self.reynolds = [int(re) for re in sorted(scales)]
+        elif reynolds is not None:
+            self.reynolds = [int(re) for re in reynolds]
+        else:
+            raise ValueError("Either scales or reynolds must be provided")
+
+        if len(set(self.reynolds)) != len(self.reynolds):
+            raise ValueError("Reynolds numbers must be unique")
+
+        if scales is not None:
+            scale_values = torch.stack(
+                [
+                    torch.stack(
+                        [
+                            scales[re]["mean"],
+                            scales[re]["rms"],
+                        ]
+                    )
+                    for re in self.reynolds
+                ]
+            )
+            scale_values = scale_values.detach().clone().to(dtype=torch_dtype, device="cpu")
+        else:
+            scale_values = torch.zeros(
+                (len(self.reynolds), 2, 2),
+                dtype=torch_dtype,
+            )
+
+        self.register_buffer("scale_values", scale_values)
+        self.model = MultiTaskJetMLP(OmegaConf.create(self.model_cfg)).to(dtype=torch_dtype)
+        self._loss_cfg = OmegaConf.create(self.loss_cfg)
+        self._re_to_index = {re: index for index, re in enumerate(self.reynolds)}
+
+        self.save_hyperparameters(
+            {
+                "model_cfg": self.model_cfg,
+                "loss_cfg": self.loss_cfg,
+                "reynolds": self.reynolds,
+                "experiment_cfg": self.experiment_cfg,
+                "dtype": self.dtype_name,
+                "optimizer": self.optimizer_name,
+                "learning_rate": self.learning_rate,
+                "weight_decay": self.weight_decay,
+            }
+        )
+
+    def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
+        """Выполняет прямой проход через MultiTaskJetMLP."""
+        return self.model(x)
+
+    def _scales_dict(self) -> dict[int, dict[str, torch.Tensor]]:
+        """Возвращает нормировки на устройстве модуля в формате compute_loss."""
+        return {
+            re: {
+                "mean": self.scale_values[index, 0],
+                "rms": self.scale_values[index, 1],
+            }
+            for re, index in self._re_to_index.items()
+        }
+
+    def _move_data_to_device(
+        self,
+        data_by_re: Mapping[int, Mapping[str, torch.Tensor]],
+    ) -> dict[int, dict[str, torch.Tensor]]:
+        """Переносит входные данные модели на устройство и dtype модуля."""
+        device = self.device
+        dtype = self.scale_values.dtype
+        return {
+            int(re): {
+                name: tensor.to(device=device, dtype=dtype) for name, tensor in tensors.items()
+            }
+            for re, tensors in data_by_re.items()
+        }
+
+    def evaluate_losses(
+        self,
+        data_by_re: Mapping[int, Mapping[str, torch.Tensor]],
+    ) -> dict[str, float]:
+        """Вычисляет составляющие loss без градиентов на текущем состоянии весов."""
+        was_training = self.training
+        self.eval()
+
+        try:
+            with torch.no_grad():
+                losses = compute_loss(
+                    model=self.model,
+                    data_by_re=self._move_data_to_device(data_by_re),
+                    scales=self._scales_dict(),
+                    cfg=self._loss_cfg,
+                )
+        finally:
+            self.train(was_training)
+
+        return {name: float(value.detach().cpu()) for name, value in losses.items()}
+
+    def training_step(
+        self,
+        batch: Mapping[int, Mapping[str, torch.Tensor]],
+        batch_idx: int,
+    ) -> torch.Tensor:
+        """Вычисляет полнобатчевый многозадачный loss для одного шага оптимизации."""
+        losses = compute_loss(
+            model=self.model,
+            data_by_re=self._move_data_to_device(batch),
+            scales=self._scales_dict(),
+            cfg=self._loss_cfg,
+        )
+        return losses["total"]
+
+    def validation_step(
+        self,
+        batch: Mapping[int, Mapping[str, torch.Tensor]],
+        batch_idx: int,
+    ) -> dict[str, float]:
+        """Вычисляет и логирует validation-составляющие loss."""
+        losses = self.evaluate_losses(batch)
+        batch_size = sum(int(tensors["X"].shape[0]) for tensors in batch.values())
+        self.log_dict(
+            {f"val_{name}": value for name, value in losses.items()},
+            prog_bar=False,
+            on_step=False,
+            on_epoch=True,
+            batch_size=batch_size,
+        )
+        return losses
+
+    def configure_optimizers(self) -> torch.optim.Optimizer:
+        """Создаёт оптимизатор из конфигурации обучения."""
+        if self.optimizer_name == "adam":
+            return torch.optim.Adam(
+                self.model.parameters(),
+                lr=self.learning_rate,
+            )
+
+        if self.optimizer_name == "adamw":
+            return torch.optim.AdamW(
+                self.model.parameters(),
+                lr=self.learning_rate,
+                weight_decay=self.weight_decay,
+            )
+
+        raise ValueError(f"Unknown optimizer: {self.optimizer_name}")
+
+    def on_save_checkpoint(self, checkpoint: dict[str, Any]) -> None:
+        """Добавляет конфигурацию и параметры нормализации в checkpoint."""
+        checkpoint["config"] = self.experiment_cfg
+        checkpoint["scales"] = {
+            re: {
+                "mean": self.scale_values[index, 0].detach().cpu().tolist(),
+                "rms": self.scale_values[index, 1].detach().cpu().tolist(),
+            }
+            for re, index in self._re_to_index.items()
+        }
