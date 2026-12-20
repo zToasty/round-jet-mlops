@@ -195,9 +195,18 @@ def build_tracking_params(
     return params
 
 
+def build_auto_run_name(cfg: DictConfig) -> str:
+    """Формирует имя MLflow run по конфигурации эксперимента."""
+    activation = str(cfg.model.activation).strip().lower()
+    rms_weight = float(cfg.loss.weights.rms)
+    rms_label = f"{rms_weight:g}"
+    seed = int(cfg.training.seed)
+    return f"{activation}_rms{rms_label}_seed{seed}"
+
+
 def create_mlflow_logger(
     cfg: DictConfig,
-    default_run_name: str,
+    default_run_name: str | None = None,
 ) -> MLFlowLogger | None:
     """Создаёт MLFlowLogger при включённом tracking."""
     if not bool(cfg.tracking.enabled):
@@ -205,9 +214,14 @@ def create_mlflow_logger(
 
     tracking_uri, artifact_location = resolve_tracking_uri(str(cfg.tracking.tracking_uri))
     configured_run_name = cfg.tracking.get("run_name")
-    run_name = (
-        str(configured_run_name) if configured_run_name not in (None, "") else default_run_name
-    )
+    if configured_run_name not in (None, ""):
+        run_name = str(configured_run_name)
+    elif "model" in cfg and "loss" in cfg and "training" in cfg:
+        run_name = build_auto_run_name(cfg)
+    elif default_run_name is not None:
+        run_name = default_run_name
+    else:
+        raise ValueError("Cannot determine MLflow run_name from configuration")
 
     return MLFlowLogger(
         experiment_name=str(cfg.tracking.experiment_name),

@@ -14,7 +14,7 @@ from lightning.pytorch import Callback
 from mlflow.tracking import MlflowClient
 from omegaconf import DictConfig
 
-from round_jet_mlops.tracking import resolve_tracking_uri
+from round_jet_mlops.tracking import build_auto_run_name, resolve_tracking_uri
 from round_jet_mlops.train import run_training
 
 CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
@@ -47,7 +47,7 @@ def _prepare_tracking_cfg(
     n_steps: int = 4,
     log_every: int = 2,
     rms_weight: float = 0.5,
-    run_name: str = "test_run",
+    run_name: str | None = "test_run",
     log_artifacts: bool = True,
     log_checkpoints: bool = True,
     evaluation_enabled: bool = False,
@@ -65,7 +65,6 @@ def _prepare_tracking_cfg(
             f"training.n_steps={n_steps}",
             f"training.log_every={log_every}",
             f"tracking.enabled={str(enabled).lower()}",
-            f"tracking.run_name={run_name}",
             f"tracking.log_artifacts={str(log_artifacts).lower()}",
             f"tracking.log_checkpoints={str(log_checkpoints).lower()}",
             f"evaluation.enabled={str(evaluation_enabled).lower()}",
@@ -77,6 +76,7 @@ def _prepare_tracking_cfg(
     )
     cfg.data.dataset_path = str(data_path)
     cfg.tracking.tracking_uri = tracking_uri
+    cfg.tracking.run_name = run_name
 
     return cfg, tracking_uri, db_path, data_path
 
@@ -110,6 +110,61 @@ def test_default_tracking_config_is_portable(tmp_path: Path) -> None:
     assert resolved_uri == f"sqlite:///{expected_db.as_posix()}"
     assert artifact_location == (expected_db.parent / "mlartifacts").as_posix()
     assert expected_db.parent.is_dir()
+
+
+def test_auto_run_name_from_configuration(tmp_path: Path) -> None:
+    """Проверяет автоматическое имя MLflow run по конфигурации."""
+    cfg = _compose_cfg(
+        overrides=[
+            "training.seed=42",
+            "model.activation=tanh",
+            "loss.weights.rms=1.0",
+        ]
+    )
+    assert build_auto_run_name(cfg) == "tanh_rms1_seed42"
+
+    cfg_softplus = _compose_cfg(
+        overrides=[
+            "training.seed=42",
+            "model.activation=softplus",
+            "loss.weights.rms=0.5",
+        ]
+    )
+    assert build_auto_run_name(cfg_softplus) == "softplus_rms0.5_seed42"
+
+    cfg_gelu = _compose_cfg(
+        overrides=[
+            "training.seed=42",
+            "model.activation=gelu",
+            "loss.weights.rms=1.0",
+        ]
+    )
+    assert build_auto_run_name(cfg_gelu) == "gelu_rms1_seed42"
+
+
+def test_auto_run_name_is_used_when_tracking_run_name_is_null(
+    sample_df: pd.DataFrame,
+    tmp_path: Path,
+) -> None:
+    """Проверяет запись автоматического имени в MLflow при run_name=null."""
+    cfg, tracking_uri, _, _ = _prepare_tracking_cfg(
+        tmp_path,
+        sample_df,
+        n_steps=1,
+        log_every=100,
+        rms_weight=0.5,
+        run_name=None,
+    )
+    run_dir = tmp_path / "run_auto_name"
+
+    run_training(cfg, run_dir)
+
+    client = MlflowClient(tracking_uri)
+    experiment = client.get_experiment_by_name(EXPERIMENT_NAME)
+    assert experiment is not None
+    runs = client.search_runs(experiment_ids=[experiment.experiment_id])
+    assert len(runs) == 1
+    assert runs[0].data.tags["mlflow.runName"] == "tanh_rms0.5_seed42"
 
 
 def test_mlflow_run_logs_params_metrics_and_artifacts(

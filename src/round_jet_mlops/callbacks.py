@@ -6,8 +6,10 @@ from time import perf_counter
 from typing import Any
 
 import pandas as pd
+import torch
 from lightning.pytorch import Callback, Trainer
 from lightning.pytorch.loggers import MLFlowLogger
+from tqdm.auto import tqdm
 
 from round_jet_mlops.data import JetDataModule
 from round_jet_mlops.model import MultiTaskLitModule
@@ -31,6 +33,10 @@ MLFLOW_METRIC_KEYS = (
     "val_mean",
     "val_rms",
     "time_s",
+)
+
+TRAINING_PROGRESS_FORMAT = (
+    "{l_bar}{bar}| {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}{postfix}]"
 )
 
 
@@ -104,6 +110,9 @@ class HistoryCheckpointCallback(Callback):
         self._start_time = 0.0
         self._best_value = float("inf")
         self._best_step: int | None = None
+        self._current_train_loss: float | None = None
+        self._current_val_loss: float | None = None
+        self._progress: tqdm | None = None
 
     @property
     def best_step(self) -> int | None:
@@ -122,6 +131,41 @@ class HistoryCheckpointCallback(Callback):
             if isinstance(logger, MLFlowLogger):
                 return logger
         return None
+
+    @staticmethod
+    def _extract_train_loss(outputs: object) -> float | None:
+        """Извлекает значение train loss из результата training_step."""
+        if isinstance(outputs, torch.Tensor):
+            return float(outputs.detach().cpu())
+
+        if isinstance(outputs, Mapping):
+            for key in ("total", "loss"):
+                value = outputs.get(key)
+                if isinstance(value, torch.Tensor):
+                    return float(value.detach().cpu())
+
+        return None
+
+    def _update_progress(self) -> None:
+        """Обновляет postfix tqdm-прогресса текущими потерями."""
+        if self._progress is None:
+            return
+
+        train_text = (
+            f"{self._current_train_loss:.4g}" if self._current_train_loss is not None else "n/a"
+        )
+        val_text = f"{self._current_val_loss:.4g}" if self._current_val_loss is not None else "n/a"
+        best_text = f"{self._best_value:.4g}" if self._best_step is not None else "n/a"
+        self._progress.set_postfix_str(
+            f"train={train_text} val={val_text} best_val={best_text}",
+            refresh=False,
+        )
+
+    def _close_progress(self) -> None:
+        """Закрывает progress bar, если он был создан."""
+        if self._progress is not None:
+            self._progress.close()
+            self._progress = None
 
     def _record(
         self,
@@ -156,11 +200,15 @@ class HistoryCheckpointCallback(Callback):
         monitored_key = f"val_{self.monitor}"
         current_value = float(record[monitored_key])
 
-        if self.save_best and current_value < self._best_value:
+        self._current_train_loss = train_losses["total"]
+        self._current_val_loss = val_losses["total"]
+
+        if current_value < self._best_value:
             self._best_value = current_value
             self._best_step = step
-            self.run_dir.mkdir(parents=True, exist_ok=True)
-            trainer.save_checkpoint(self.best_path)
+            if self.save_best:
+                self.run_dir.mkdir(parents=True, exist_ok=True)
+                trainer.save_checkpoint(self.best_path, weights_only=False)
 
         logger = self._get_mlflow_logger(trainer)
         if logger is not None:
@@ -219,7 +267,17 @@ class HistoryCheckpointCallback(Callback):
         self._start_time = perf_counter()
         self._best_value = float("inf")
         self._best_step = None
+        self._current_train_loss = None
+        self._current_val_loss = None
         self.history = []
+
+        self._progress = tqdm(
+            total=self.max_steps,
+            desc="Training",
+            unit="step",
+            dynamic_ncols=True,
+            bar_format=TRAINING_PROGRESS_FORMAT,
+        )
 
         logger = self._get_mlflow_logger(trainer)
         if logger is not None and self.tracking_params is not None:
@@ -229,6 +287,7 @@ class HistoryCheckpointCallback(Callback):
             logger.log_hyperparams(params)
 
         self._record(trainer, pl_module, step=0)
+        self._update_progress()
 
     def on_train_batch_end(
         self,
@@ -238,11 +297,28 @@ class HistoryCheckpointCallback(Callback):
         batch: object,
         batch_idx: int,
     ) -> None:
-        """Выполняет контрольную оценку каждые log_every шагов и на последнем шаге."""
+        """Выполняет контрольную оценку и обновляет progress bar на каждом шаге."""
         step = int(trainer.global_step)
 
         if step > 0 and (step % self.log_every == 0 or step == self.max_steps):
             self._record(trainer, pl_module, step=step)
+        else:
+            train_loss = self._extract_train_loss(outputs)
+            if train_loss is not None:
+                self._current_train_loss = train_loss
+
+        if self._progress is not None:
+            self._progress.update(1)
+            self._update_progress()
+
+    def on_exception(
+        self,
+        trainer: Trainer,
+        pl_module: MultiTaskLitModule,
+        exception: BaseException,
+    ) -> None:
+        """Закрывает progress bar при ошибке обучения."""
+        self._close_progress()
 
     def on_train_end(
         self,
@@ -261,7 +337,14 @@ class HistoryCheckpointCallback(Callback):
         )
 
         if self.save_last:
-            trainer.save_checkpoint(self.last_path)
+            trainer.save_checkpoint(self.last_path, weights_only=False)
+
+        if self._progress is not None:
+            remaining_updates = self.max_steps - int(self._progress.n)
+            if remaining_updates > 0:
+                self._progress.update(remaining_updates)
+            self._update_progress()
+        self._close_progress()
 
         logger = self._get_mlflow_logger(trainer)
 

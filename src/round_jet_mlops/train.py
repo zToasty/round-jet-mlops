@@ -4,6 +4,7 @@ from pathlib import Path
 
 import hydra
 import lightning.pytorch as pl
+import pandas as pd
 from hydra.core.hydra_config import HydraConfig
 from lightning.pytorch import Callback, Trainer
 from omegaconf import DictConfig, OmegaConf
@@ -88,9 +89,7 @@ def run_training(
 
     tracking = cfg.get("tracking")
     tracking_enabled = bool(tracking.enabled) if tracking is not None else False
-    mlflow_logger = (
-        create_mlflow_logger(cfg, default_run_name=run_dir.name) if tracking_enabled else None
-    )
+    mlflow_logger = create_mlflow_logger(cfg) if tracking_enabled else None
     tracking_params = (
         build_tracking_params(cfg, module, datamodule) if mlflow_logger is not None else None
     )
@@ -150,6 +149,26 @@ def run_training(
     return module, trainer
 
 
+def format_training_summary(run_dir: Path) -> str:
+    """Формирует краткую сводку по завершённому обучению."""
+    history_path = Path(run_dir) / "training_history.csv"
+    history = pd.read_csv(history_path)
+    best_index = history["val_total"].idxmin()
+    best_step = int(history.loc[best_index, "step"])
+    best_val_total = float(history.loc[best_index, "val_total"])
+    training_time = float(history["time_s"].iloc[-1])
+
+    return "\n".join(
+        [
+            "Training completed",
+            f"  Best step: {best_step}",
+            f"  Best validation loss: {best_val_total:.6f}",
+            f"  Training time: {training_time:.2f} s",
+            f"  Run directory: {Path(run_dir)}",
+        ]
+    )
+
+
 @hydra.main(
     version_base=None,
     config_path="../../configs",
@@ -159,10 +178,8 @@ def main(cfg: DictConfig) -> None:
     """Точка входа Hydra для обучения MultiTaskJetMLP."""
     base_run_dir = Path(HydraConfig.get().runtime.output_dir)
     run_dir = _resolve_run_dir(base_run_dir)
-    module, trainer = run_training(cfg, run_dir)
-    print(f"Run directory: {run_dir}")
-    print(f"Final global step: {trainer.global_step}")
-    print(f"Model dtype: {module.model.input_block.layers[0].weight.dtype}")
+    run_training(cfg, run_dir)
+    print(format_training_summary(run_dir))
 
 
 if __name__ == "__main__":
