@@ -1,0 +1,6 @@
+enabled: true
+tracking_uri: sqlite:///mlruns/mlflow.db
+experiment_name: round-jet-multitask
+run_name: null
+log_artifacts: true
+log_checkpoints: true

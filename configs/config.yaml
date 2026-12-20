@@ -3,6 +3,7 @@ defaults:
   - data: round_jet
   - loss: normalized
   - training: default
+  - tracking: mlflow
   - _self_
 
 experiment_name: multitask_jet

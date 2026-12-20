@@ -11,6 +11,7 @@ from omegaconf import DictConfig, OmegaConf
 from round_jet_mlops.callbacks import HistoryCheckpointCallback
 from round_jet_mlops.data import JetDataModule
 from round_jet_mlops.model import MultiTaskLitModule
+from round_jet_mlops.tracking import build_tracking_params, create_mlflow_logger
 
 
 def _resolve_run_dir(base_dir: Path) -> Path:
@@ -74,6 +75,26 @@ def run_training(
         weight_decay=float(cfg.training.get("weight_decay", 0.01)),
     )
 
+    run_dir.mkdir(parents=True, exist_ok=True)
+    OmegaConf.save(
+        config=OmegaConf.create(experiment_cfg),
+        f=str(run_dir / "config.yaml"),
+        resolve=True,
+    )
+    (run_dir / "model_architecture.txt").write_text(
+        str(module.model),
+        encoding="utf-8",
+    )
+
+    tracking = cfg.get("tracking")
+    tracking_enabled = bool(tracking.enabled) if tracking is not None else False
+    mlflow_logger = (
+        create_mlflow_logger(cfg, default_run_name=run_dir.name) if tracking_enabled else None
+    )
+    tracking_params = (
+        build_tracking_params(cfg, module, datamodule) if mlflow_logger is not None else None
+    )
+
     history_callback = HistoryCheckpointCallback(
         run_dir=run_dir,
         log_every=log_every,
@@ -81,6 +102,11 @@ def run_training(
         monitor=str(cfg.training.get("monitor", "total")),
         save_best=bool(cfg.training.get("save_best", True)),
         save_last=bool(cfg.training.get("save_last", True)),
+        tracking_params=tracking_params,
+        log_artifacts=bool(tracking.get("log_artifacts", True)) if tracking is not None else True,
+        log_checkpoints=bool(tracking.get("log_checkpoints", True))
+        if tracking is not None
+        else True,
     )
 
     callbacks: list[Callback] = [history_callback]
@@ -93,7 +119,8 @@ def run_training(
         accelerator=str(cfg.training.accelerator),
         devices=cfg.training.devices,
         precision=str(cfg.training.precision),
-        logger=False,
+        logger=mlflow_logger if mlflow_logger is not None else False,
+        enable_autolog_hparams=False,
         enable_checkpointing=False,
         enable_progress_bar=False,
         enable_model_summary=False,

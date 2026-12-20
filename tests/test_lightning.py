@@ -28,6 +28,7 @@ def _compose_cfg(**overrides: str) -> DictConfig:
         "training.accelerator=cpu",
         "training.precision=64-true",
         "training.seed=42",
+        "tracking.enabled=false",
     ]
     extra_overrides = [f"training.{key}={value}" for key, value in overrides.items()]
 

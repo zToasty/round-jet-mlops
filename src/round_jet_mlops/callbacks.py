@@ -1,10 +1,13 @@
 """Callback для истории обучения и сохранения чекпоинтов MultiTaskJetMLP."""
 
+from collections.abc import Mapping
 from pathlib import Path
 from time import perf_counter
+from typing import Any
 
 import pandas as pd
 from lightning.pytorch import Callback, Trainer
+from lightning.pytorch.loggers import MLFlowLogger
 
 from round_jet_mlops.data import JetDataModule
 from round_jet_mlops.model import MultiTaskLitModule
@@ -20,9 +23,19 @@ HISTORY_COLUMNS = [
     "val_total",
 ]
 
+MLFLOW_METRIC_KEYS = (
+    "train_total",
+    "train_mean",
+    "train_rms",
+    "val_total",
+    "val_mean",
+    "val_rms",
+    "time_s",
+)
+
 
 class HistoryCheckpointCallback(Callback):
-    """Сохраняет историю обучения и лучший/последний чекпоинты.
+    """Сохраняет историю обучения, чекпоинты и метрики/артефакты MLflow.
 
     Оценка train и validation выполняется на одном и том же состоянии
     весов: до первого шага оптимизации (step=0), каждые ``log_every``
@@ -35,6 +48,9 @@ class HistoryCheckpointCallback(Callback):
         monitor: Название составляющей loss для выбора best.ckpt.
         save_best: Сохранять ли лучший чекпоинт.
         save_last: Сохранять ли последний чекпоинт.
+        tracking_params: Параметры эксперимента для MLflow.
+        log_artifacts: Загружать ли конфигурацию, историю и архитектуру в MLflow.
+        log_checkpoints: Загружать ли чекпоинты в MLflow.
     """
 
     def __init__(
@@ -45,6 +61,9 @@ class HistoryCheckpointCallback(Callback):
         monitor: str = "total",
         save_best: bool = True,
         save_last: bool = True,
+        tracking_params: Mapping[str, Any] | None = None,
+        log_artifacts: bool = True,
+        log_checkpoints: bool = True,
     ) -> None:
         super().__init__()
 
@@ -63,6 +82,9 @@ class HistoryCheckpointCallback(Callback):
         self.monitor = monitor
         self.save_best = save_best
         self.save_last = save_last
+        self.tracking_params = dict(tracking_params) if tracking_params is not None else None
+        self.log_artifacts = log_artifacts
+        self.log_checkpoints = log_checkpoints
 
         self.history_path = self.run_dir / "training_history.csv"
         self.best_path = self.run_dir / "best.ckpt"
@@ -82,6 +104,14 @@ class HistoryCheckpointCallback(Callback):
     def best_value(self) -> float:
         """Возвращает лучшее значение отслеживаемой validation-метрики."""
         return self._best_value
+
+    @staticmethod
+    def _get_mlflow_logger(trainer: Trainer) -> MLFlowLogger | None:
+        """Возвращает активный MLFlowLogger или None."""
+        for logger in trainer.loggers:
+            if isinstance(logger, MLFlowLogger):
+                return logger
+        return None
 
     def _record(
         self,
@@ -122,6 +152,53 @@ class HistoryCheckpointCallback(Callback):
             self.run_dir.mkdir(parents=True, exist_ok=True)
             trainer.save_checkpoint(self.best_path)
 
+        logger = self._get_mlflow_logger(trainer)
+        if logger is not None:
+            metrics = {key: float(record[key]) for key in MLFLOW_METRIC_KEYS}
+            metrics["learning_rate"] = float(pl_module.learning_rate)
+            logger.log_metrics(metrics, step=step)
+
+    def _log_summary(self, logger: MLFlowLogger, step: int) -> None:
+        """Логирует итоговые метрики обучения в MLflow."""
+        if not self.history:
+            return
+
+        best_record = min(self.history, key=lambda item: float(item["val_total"]))
+        final_record = self.history[-1]
+
+        summary = {
+            "best_step": float(best_record["step"]),
+            "best_val_total": float(best_record["val_total"]),
+            "final_train_total": float(final_record["train_total"]),
+            "final_val_total": float(final_record["val_total"]),
+            "training_time_s": perf_counter() - self._start_time,
+        }
+        logger.log_metrics(summary, step=step)
+
+    def _log_artifacts(self, logger: MLFlowLogger) -> None:
+        """Загружает разрешённую конфигурацию, историю, архитектуру и чекпоинты."""
+        run_id = logger.run_id
+        if run_id is None:
+            return
+
+        client = logger.experiment
+
+        if self.log_artifacts:
+            for filename in (
+                "config.yaml",
+                "training_history.csv",
+                "model_architecture.txt",
+            ):
+                path = self.run_dir / filename
+                if path.is_file():
+                    client.log_artifact(run_id, str(path))
+
+        if self.log_checkpoints:
+            for filename in ("best.ckpt", "last.ckpt"):
+                path = self.run_dir / filename
+                if path.is_file():
+                    client.log_artifact(run_id, str(path))
+
     def on_train_start(
         self,
         trainer: Trainer,
@@ -133,6 +210,14 @@ class HistoryCheckpointCallback(Callback):
         self._best_value = float("inf")
         self._best_step = None
         self.history = []
+
+        logger = self._get_mlflow_logger(trainer)
+        if logger is not None and self.tracking_params is not None:
+            params = dict(self.tracking_params)
+            params["runtime.device"] = str(trainer.strategy.root_device)
+            params["runtime.dtype"] = str(pl_module.scale_values.dtype)
+            logger.log_hyperparams(params)
+
         self._record(trainer, pl_module, step=0)
 
     def on_train_batch_end(
@@ -154,7 +239,7 @@ class HistoryCheckpointCallback(Callback):
         trainer: Trainer,
         pl_module: MultiTaskLitModule,
     ) -> None:
-        """Фиксирует финальное состояние и сохраняет last.ckpt."""
+        """Фиксирует финальное состояние, сохраняет last.ckpt и артефакты MLflow."""
         step = int(trainer.global_step)
 
         if not self.history or self.history[-1]["step"] != step:
@@ -167,3 +252,8 @@ class HistoryCheckpointCallback(Callback):
 
         if self.save_last:
             trainer.save_checkpoint(self.last_path)
+
+        logger = self._get_mlflow_logger(trainer)
+        if logger is not None:
+            self._log_summary(logger, step)
+            self._log_artifacts(logger)

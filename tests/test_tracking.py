@@ -1,0 +1,325 @@
+"""Тесты интеграции MLflow Tracking с обучением."""
+
+import hashlib
+import platform
+from pathlib import Path
+
+import lightning.pytorch as pl
+import pandas as pd
+import pytest
+import torch
+from hydra import compose, initialize_config_dir
+from lightning.pytorch import Callback
+from mlflow.tracking import MlflowClient
+from omegaconf import DictConfig
+
+from round_jet_mlops.tracking import resolve_tracking_uri
+from round_jet_mlops.train import run_training
+
+CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
+EXPERIMENT_NAME = "round-jet-multitask-test"
+
+
+def _compose_cfg(
+    *,
+    overrides: list[str] | None = None,
+) -> DictConfig:
+    """Собирает конфигурацию Hydra для тестов tracking."""
+    base_overrides = [
+        "training.accelerator=cpu",
+        "training.precision=64-true",
+        "training.seed=42",
+        f"tracking.experiment_name={EXPERIMENT_NAME}",
+    ]
+    with initialize_config_dir(version_base=None, config_dir=str(CONFIG_DIR)):
+        return compose(
+            config_name="config",
+            overrides=[*base_overrides, *(overrides or [])],
+        )
+
+
+def _prepare_tracking_cfg(
+    tmp_path: Path,
+    sample_df: pd.DataFrame,
+    *,
+    enabled: bool = True,
+    n_steps: int = 4,
+    log_every: int = 2,
+    rms_weight: float = 0.5,
+    run_name: str = "test_run",
+    log_artifacts: bool = True,
+    log_checkpoints: bool = True,
+) -> tuple[DictConfig, str, Path, Path]:
+    """Создаёт конфигурацию с изолированным временным SQLite-хранилищем MLflow."""
+    data_path = tmp_path / "profile_statistics.csv"
+    sample_df.to_csv(data_path, index=False)
+
+    db_path = tmp_path / "mlruns" / "mlflow.db"
+    tracking_uri = f"sqlite:///{db_path.as_posix()}"
+
+    cfg = _compose_cfg(
+        overrides=[
+            f"training.n_steps={n_steps}",
+            f"training.log_every={log_every}",
+            f"tracking.enabled={str(enabled).lower()}",
+            f"tracking.run_name={run_name}",
+            f"tracking.log_artifacts={str(log_artifacts).lower()}",
+            f"tracking.log_checkpoints={str(log_checkpoints).lower()}",
+            "loss.weights.mean=1.0",
+            f"loss.weights.rms={rms_weight}",
+        ]
+    )
+    cfg.data.dataset_path = str(data_path)
+    cfg.tracking.tracking_uri = tracking_uri
+
+    return cfg, tracking_uri, db_path, data_path
+
+
+def _metric_values_by_step(
+    client: MlflowClient,
+    run_id: str,
+    metric_name: str,
+) -> dict[int, float]:
+    """Возвращает историю метрики в виде словаря step -> value."""
+    history = client.get_metric_history(run_id, metric_name)
+    return {int(metric.step): float(metric.value) for metric in history}
+
+
+def test_default_tracking_config_is_portable(tmp_path: Path) -> None:
+    """Проверяет параметры конфигурации MLflow и разрешение путей."""
+    cfg = _compose_cfg(overrides=["tracking.experiment_name=round-jet-multitask"])
+
+    assert cfg.tracking.enabled is True
+    assert cfg.tracking.tracking_uri == "sqlite:///mlruns/mlflow.db"
+    assert cfg.tracking.experiment_name == "round-jet-multitask"
+    assert cfg.tracking.run_name is None
+    assert cfg.tracking.log_artifacts is True
+    assert cfg.tracking.log_checkpoints is True
+
+    resolved_uri, artifact_location = resolve_tracking_uri(
+        str(cfg.tracking.tracking_uri),
+        project_root=tmp_path,
+    )
+    expected_db = (tmp_path / "mlruns" / "mlflow.db").resolve()
+    assert resolved_uri == f"sqlite:///{expected_db.as_posix()}"
+    assert artifact_location == (expected_db.parent / "mlartifacts").as_posix()
+    assert expected_db.parent.is_dir()
+
+
+def test_mlflow_run_logs_params_metrics_and_artifacts(
+    sample_df: pd.DataFrame,
+    tmp_path: Path,
+) -> None:
+    """Проверяет один успешный run, параметры, метрики, артефакты и статус."""
+    cfg, tracking_uri, db_path, data_path = _prepare_tracking_cfg(tmp_path, sample_df)
+    run_dir = tmp_path / "run"
+
+    run_training(cfg, run_dir)
+
+    assert db_path.is_file()
+    assert not (run_dir / "mlruns").exists()
+    assert not any(run_dir.rglob("mlflow.db"))
+
+    client = MlflowClient(tracking_uri)
+    experiment = client.get_experiment_by_name(EXPERIMENT_NAME)
+    assert experiment is not None
+    runs = client.search_runs(experiment_ids=[experiment.experiment_id])
+    assert len(runs) == 1
+
+    run = runs[0]
+    run_id = run.info.run_id
+    assert run.info.status == "FINISHED"
+    assert run.data.tags["mlflow.runName"] == "test_run"
+
+    params = run.data.params
+    assert params["model.class"] == "MultiTaskJetMLP"
+    assert params["model.activation"] == "tanh"
+    assert "16" in params["model.input_dims"] and "64" in params["model.input_dims"]
+    assert "64" in params["model.residual_dims"]
+    assert "32" in params["model.head_dims"]
+    assert int(params["model.trainable_parameters"]) > 0
+    assert params["training.optimizer"] == "adam"
+    assert float(params["training.learning_rate"]) == pytest.approx(0.001)
+    assert int(params["training.seed"]) == 42
+    assert int(params["training.n_steps"]) == 4
+    assert int(params["training.max_steps"]) == 4
+    assert float(params["loss.weights.mean"]) == pytest.approx(1.0)
+    assert float(params["loss.weights.rms"]) == pytest.approx(0.5)
+    assert "5500" in params["data.reynolds"] and "11000" in params["data.reynolds"]
+    assert "2" in params["data.train_h_mm"]
+    assert "10" in params["data.val_h_mm"]
+    assert float(params["data.diameter_mm"]) == pytest.approx(9.5)
+    assert float(params["data.velocity_scale"]) == pytest.approx(10.0)
+    assert float(params["data.re_ref"]) == pytest.approx(5500.0)
+    assert int(params["dataset.train_points"]) == 60
+    assert int(params["dataset.val_points"]) == 20
+    assert int(params["dataset.total_points"]) == 80
+    assert params["dataset.sha256"] == hashlib.sha256(data_path.read_bytes()).hexdigest()
+    assert params["python.version"] == platform.python_version()
+    assert params["torch.version"] == torch.__version__
+    assert params["lightning.version"] == pl.__version__
+    assert "git.commit" in params
+    assert "git.branch" in params
+    assert params["git.dirty"] in {"True", "False", "unknown"}
+    assert params["runtime.device"] == "cpu"
+    assert params["runtime.dtype"] == "torch.float64"
+    assert "loss_scales.Re5500.mean.0" in params
+
+    history = pd.read_csv(run_dir / "training_history.csv")
+    assert history["step"].tolist() == [0, 2, 4]
+
+    for key in (
+        "train_total",
+        "train_mean",
+        "train_rms",
+        "val_total",
+        "val_mean",
+        "val_rms",
+        "time_s",
+    ):
+        metric_history = _metric_values_by_step(client, run_id, key)
+        assert sorted(metric_history) == history["step"].tolist()
+        for step, expected in zip(history["step"], history[key], strict=True):
+            assert metric_history[int(step)] == pytest.approx(
+                float(expected),
+                rel=0.0,
+                abs=1e-12,
+            )
+
+    lr_history = _metric_values_by_step(client, run_id, "learning_rate")
+    assert sorted(lr_history) == history["step"].tolist()
+    for value in lr_history.values():
+        assert value == pytest.approx(0.001)
+
+    best_row = history.loc[history["val_total"].idxmin()]
+    final_row = history.iloc[-1]
+    final_metrics = client.get_run(run_id).data.metrics
+    assert final_metrics["best_step"] == pytest.approx(float(best_row["step"]))
+    assert final_metrics["best_val_total"] == pytest.approx(float(best_row["val_total"]))
+    assert final_metrics["final_train_total"] == pytest.approx(float(final_row["train_total"]))
+    assert final_metrics["final_val_total"] == pytest.approx(float(final_row["val_total"]))
+    assert final_metrics["training_time_s"] >= float(final_row["time_s"])
+
+    artifact_names = {artifact.path for artifact in client.list_artifacts(run_id)}
+    assert artifact_names == {
+        "config.yaml",
+        "training_history.csv",
+        "model_architecture.txt",
+        "best.ckpt",
+        "last.ckpt",
+    }
+    assert not any("profile_statistics" in name for name in artifact_names)
+
+    download_dir = tmp_path / "downloaded"
+    config_artifact = Path(client.download_artifacts(run_id, "config.yaml", download_dir))
+    config_text = config_artifact.read_text(encoding="utf-8")
+    assert "n_steps: 4" in config_text
+    assert "weights:" in config_text
+    assert "${" not in config_text
+
+    architecture_artifact = Path(
+        client.download_artifacts(run_id, "model_architecture.txt", download_dir)
+    )
+    assert "MultiTaskJetMLP" in architecture_artifact.read_text(encoding="utf-8")
+
+    history_artifact = Path(client.download_artifacts(run_id, "training_history.csv", download_dir))
+    assert history_artifact.read_text(encoding="utf-8") == (
+        run_dir / "training_history.csv"
+    ).read_text(encoding="utf-8")
+
+    artifact_location = Path(client.get_experiment(experiment.experiment_id).artifact_location)
+    assert tmp_path.resolve() in artifact_location.resolve().parents
+    assert run_dir.resolve() not in artifact_location.resolve().parents
+
+
+def test_tracking_disabled_does_not_create_mlflow_storage(
+    sample_df: pd.DataFrame,
+    tmp_path: Path,
+) -> None:
+    """Проверяет обучение с выключенным MLflow Tracking."""
+    cfg, _, db_path, _ = _prepare_tracking_cfg(
+        tmp_path,
+        sample_df,
+        enabled=False,
+        n_steps=2,
+        log_every=100,
+    )
+    run_dir = tmp_path / "run_disabled"
+
+    _, trainer = run_training(cfg, run_dir)
+
+    assert not db_path.exists()
+    assert not db_path.parent.exists()
+    assert trainer.loggers == []
+    assert (run_dir / "training_history.csv").is_file()
+    assert (run_dir / "best.ckpt").is_file()
+    assert (run_dir / "last.ckpt").is_file()
+    assert trainer.global_step == 2
+
+
+def test_mlflow_artifact_flags_respected(
+    sample_df: pd.DataFrame,
+    tmp_path: Path,
+) -> None:
+    """Проверяет отключение загрузки артефактов и чекпоинтов в MLflow."""
+    cfg, tracking_uri, _, _ = _prepare_tracking_cfg(
+        tmp_path,
+        sample_df,
+        n_steps=1,
+        log_every=100,
+        log_artifacts=False,
+        log_checkpoints=False,
+    )
+    run_dir = tmp_path / "run_no_artifacts"
+
+    run_training(cfg, run_dir)
+
+    client = MlflowClient(tracking_uri)
+    experiment = client.get_experiment_by_name(EXPERIMENT_NAME)
+    assert experiment is not None
+    runs = client.search_runs(experiment_ids=[experiment.experiment_id])
+    assert len(runs) == 1
+    assert runs[0].info.status == "FINISHED"
+    assert client.list_artifacts(runs[0].info.run_id) == []
+    assert (run_dir / "best.ckpt").is_file()
+    assert (run_dir / "last.ckpt").is_file()
+
+
+class _FailingCallback(Callback):
+    """Callback, вызывающий ошибку после первого шага обучения."""
+
+    def on_train_batch_end(
+        self,
+        trainer: pl.Trainer,
+        pl_module: pl.LightningModule,
+        outputs: object,
+        batch: object,
+        batch_idx: int,
+    ) -> None:
+        if trainer.global_step >= 1:
+            raise RuntimeError("forced training failure")
+
+
+def test_mlflow_run_marked_failed_on_exception(
+    sample_df: pd.DataFrame,
+    tmp_path: Path,
+) -> None:
+    """Проверяет статус FAILED при исключении во время обучения."""
+    cfg, tracking_uri, _, _ = _prepare_tracking_cfg(
+        tmp_path,
+        sample_df,
+        n_steps=2,
+        log_every=100,
+        run_name="failing_run",
+    )
+    run_dir = tmp_path / "run_failed"
+
+    with pytest.raises(RuntimeError, match="forced training failure"):
+        run_training(cfg, run_dir, extra_callbacks=[_FailingCallback()])
+
+    client = MlflowClient(tracking_uri)
+    experiment = client.get_experiment_by_name(EXPERIMENT_NAME)
+    assert experiment is not None
+    runs = client.search_runs(experiment_ids=[experiment.experiment_id])
+    assert len(runs) == 1
+    assert runs[0].info.status == "FAILED"
