@@ -1,0 +1,16 @@
+device: auto
+checkpoint: best
+checkpoint_path: null
+run_dir: null
+output_dir: null
+
+mode: dataset
+csv_path: null
+dataset_path: null
+
+grid:
+  re: 5500
+  h_mm: [75]
+  x_D_min: -1.0
+  x_D_max: 1.0
+  n_points: 200

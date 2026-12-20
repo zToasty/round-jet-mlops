@@ -1,0 +1,10 @@
+defaults:
+  - inference: default
+  - _self_
+
+inference:
+  checkpoint: both
+
+hydra:
+  job:
+    chdir: false

@@ -5,6 +5,7 @@ import platform
 from pathlib import Path
 
 import lightning.pytorch as pl
+import numpy as np
 import pandas as pd
 import pytest
 import torch
@@ -49,6 +50,7 @@ def _prepare_tracking_cfg(
     run_name: str = "test_run",
     log_artifacts: bool = True,
     log_checkpoints: bool = True,
+    evaluation_enabled: bool = False,
 ) -> tuple[DictConfig, str, Path, Path]:
     """Создаёт конфигурацию с изолированным временным SQLite-хранилищем MLflow."""
     data_path = tmp_path / "profile_statistics.csv"
@@ -65,6 +67,8 @@ def _prepare_tracking_cfg(
             f"tracking.run_name={run_name}",
             f"tracking.log_artifacts={str(log_artifacts).lower()}",
             f"tracking.log_checkpoints={str(log_checkpoints).lower()}",
+            f"evaluation.enabled={str(evaluation_enabled).lower()}",
+            "evaluation.device=cpu",
             "loss.weights.mean=1.0",
             f"loss.weights.rms={rms_weight}",
         ]
@@ -255,6 +259,64 @@ def test_tracking_disabled_does_not_create_mlflow_storage(
     assert (run_dir / "best.ckpt").is_file()
     assert (run_dir / "last.ckpt").is_file()
     assert trainer.global_step == 2
+
+
+def test_mlflow_logs_auto_evaluation_metrics_and_artifact_copies(
+    sample_df: pd.DataFrame,
+    tmp_path: Path,
+) -> None:
+    """Проверяет автоматическую оценку best checkpoint после обучения."""
+    cfg, tracking_uri, _, _ = _prepare_tracking_cfg(
+        tmp_path,
+        sample_df,
+        n_steps=2,
+        log_every=100,
+        run_name="auto_eval_run",
+        evaluation_enabled=True,
+    )
+    run_dir = tmp_path / "run_auto_eval"
+
+    _, trainer = run_training(cfg, run_dir)
+
+    assert trainer.global_step == 2
+    eval_dir = run_dir / "evaluation" / "best"
+    assert (eval_dir / "predictions.csv").is_file()
+    assert (eval_dir / "metrics.csv").is_file()
+    assert (eval_dir / "metrics_summary.csv").is_file()
+
+    client = MlflowClient(tracking_uri)
+    experiment = client.get_experiment_by_name(EXPERIMENT_NAME)
+    assert experiment is not None
+    runs = client.search_runs(experiment_ids=[experiment.experiment_id])
+    assert len(runs) == 1
+    run = runs[0]
+    run_id = run.info.run_id
+    assert run.info.status == "FINISHED"
+
+    artifacts = {artifact.path for artifact in client.list_artifacts(run_id)}
+    assert "metrics.csv" in artifacts
+    assert "metrics_summary.csv" in artifacts
+    assert "predictions.csv" not in artifacts
+    assert "best.ckpt" in artifacts
+    assert "last.ckpt" in artifacts
+    assert not any("profile_statistics" in name for name in artifacts)
+
+    summary = pd.read_csv(eval_dir / "metrics_summary.csv")
+    logged_metrics = client.get_run(run_id).data.metrics
+    expected_keys = {
+        f"{prefix}_{metric_name.lower()}_{component}"
+        for prefix in ("train", "val")
+        for metric_name in ("MAE", "RMSE", "R2")
+        for component in ("U", "V", "RMSU", "RMSV")
+    }
+    assert expected_keys.issubset(logged_metrics)
+    for row in summary.itertuples(index=False):
+        prefix = "val" if row.split == "validation" else "train"
+        for metric_name in ("MAE", "RMSE", "R2"):
+            value = float(getattr(row, metric_name))
+            if np.isfinite(value):
+                key = f"{prefix}_{metric_name.lower()}_{row.component}"
+                assert logged_metrics[key] == pytest.approx(value, rel=0.0, abs=1e-12)
 
 
 def test_mlflow_artifact_flags_respected(

@@ -4,6 +4,7 @@ defaults:
   - loss: normalized
   - training: default
   - tracking: mlflow
+  - evaluation: default
   - _self_
 
 experiment_name: multitask_jet

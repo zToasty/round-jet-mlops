@@ -64,6 +64,8 @@ class HistoryCheckpointCallback(Callback):
         tracking_params: Mapping[str, Any] | None = None,
         log_artifacts: bool = True,
         log_checkpoints: bool = True,
+        evaluation_enabled: bool = False,
+        evaluation_device: str = "auto",
     ) -> None:
         super().__init__()
 
@@ -85,6 +87,9 @@ class HistoryCheckpointCallback(Callback):
         self.tracking_params = dict(tracking_params) if tracking_params is not None else None
         self.log_artifacts = log_artifacts
         self.log_checkpoints = log_checkpoints
+        self.evaluation_enabled = evaluation_enabled
+        self.evaluation_device = evaluation_device
+        self.evaluation_metrics: dict[str, float] | None = None
 
         self.history_path = self.run_dir / "training_history.csv"
         self.best_path = self.run_dir / "best.ckpt"
@@ -254,6 +259,26 @@ class HistoryCheckpointCallback(Callback):
             trainer.save_checkpoint(self.last_path)
 
         logger = self._get_mlflow_logger(trainer)
+
+        if self.evaluation_enabled:
+            from round_jet_mlops.evaluate import auto_evaluate_best_checkpoint
+
+            eval_metrics, artifact_paths, _ = auto_evaluate_best_checkpoint(
+                self.run_dir,
+                device=self.evaluation_device,
+            )
+            self.evaluation_metrics = eval_metrics
+
+            if logger is not None and eval_metrics:
+                logger.log_metrics(eval_metrics, step=step)
+
+                run_id = logger.run_id
+                client = logger.experiment
+                if run_id is not None:
+                    for artifact_path in artifact_paths:
+                        if artifact_path.is_file():
+                            client.log_artifact(run_id, str(artifact_path))
+
         if logger is not None:
             self._log_summary(logger, step)
             self._log_artifacts(logger)

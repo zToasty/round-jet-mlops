@@ -1,0 +1,7 @@
+defaults:
+  - inference: default
+  - _self_
+
+hydra:
+  job:
+    chdir: false

@@ -95,6 +95,10 @@ def run_training(
         build_tracking_params(cfg, module, datamodule) if mlflow_logger is not None else None
     )
 
+    evaluation = cfg.get("evaluation")
+    evaluation_enabled = bool(evaluation.enabled) if evaluation is not None else False
+    evaluation_device = str(evaluation.device) if evaluation is not None else "auto"
+
     history_callback = HistoryCheckpointCallback(
         run_dir=run_dir,
         log_every=log_every,
@@ -107,6 +111,8 @@ def run_training(
         log_checkpoints=bool(tracking.get("log_checkpoints", True))
         if tracking is not None
         else True,
+        evaluation_enabled=evaluation_enabled,
+        evaluation_device=evaluation_device,
     )
 
     callbacks: list[Callback] = [history_callback]

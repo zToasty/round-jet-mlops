@@ -108,6 +108,29 @@ def split_data(
     )
 
 
+def normalize_inputs(
+    df: pd.DataFrame,
+    cfg: DictConfig,
+) -> pd.DataFrame:
+    """Выполняет обезразмеривание входных координат модели.
+
+    Args:
+        df: DataFrame с колонками ``Re``, ``h_mm``, ``x_D``.
+        cfg: Конфигурация экспериментальных данных.
+
+    Returns:
+        DataFrame с дополнительными безразмерными признаками X, Z, R.
+    """
+
+    df = df.copy()
+
+    df["X"] = df["x_D"]
+    df["Z"] = df["h_mm"] / cfg.diameter_mm
+    df["R"] = df["Re"] / cfg.re_ref
+
+    return df
+
+
 def normalize_data(
     df: pd.DataFrame,
     cfg: DictConfig,
@@ -125,11 +148,7 @@ def normalize_data(
         DataFrame с дополнительными безразмерными столбцами.
     """
 
-    df = df.copy()
-
-    df["X"] = df["x_D"]
-    df["Z"] = df["h_mm"] / cfg.diameter_mm
-    df["R"] = df["Re"] / cfg.re_ref
+    df = normalize_inputs(df, cfg)
 
     df["u"] = df["U"] / cfg.velocity_scale
     df["v"] = df["V"] / cfg.velocity_scale
