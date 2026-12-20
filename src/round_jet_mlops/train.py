@@ -99,6 +99,14 @@ def run_training(
     evaluation_enabled = bool(evaluation.enabled) if evaluation is not None else False
     evaluation_device = str(evaluation.device) if evaluation is not None else "auto"
 
+    visualization = cfg.get("visualization")
+    visualization_enabled = bool(visualization.enabled) if visualization is not None else False
+    visualization_cfg = (
+        OmegaConf.to_container(visualization, resolve=True) if visualization is not None else None
+    )
+    if visualization_cfg is not None and not isinstance(visualization_cfg, dict):
+        raise TypeError("Expected dictionary visualization configuration")
+
     history_callback = HistoryCheckpointCallback(
         run_dir=run_dir,
         log_every=log_every,
@@ -113,6 +121,8 @@ def run_training(
         else True,
         evaluation_enabled=evaluation_enabled,
         evaluation_device=evaluation_device,
+        visualization_enabled=visualization_enabled,
+        visualization_cfg=visualization_cfg,
     )
 
     callbacks: list[Callback] = [history_callback]

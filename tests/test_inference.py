@@ -56,6 +56,7 @@ def _train_small_run(
                 "training.log_every=100",
                 "tracking.enabled=false",
                 "evaluation.enabled=false",
+                "visualization.enabled=false",
             ],
         )
     cfg.data.dataset_path = str(data_path)

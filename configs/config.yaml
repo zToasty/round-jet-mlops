@@ -5,6 +5,7 @@ defaults:
   - training: default
   - tracking: mlflow
   - evaluation: default
+  - visualization: default
   - _self_
 
 experiment_name: multitask_jet

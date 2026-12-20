@@ -51,6 +51,7 @@ def _prepare_tracking_cfg(
     log_artifacts: bool = True,
     log_checkpoints: bool = True,
     evaluation_enabled: bool = False,
+    visualization_enabled: bool = False,
 ) -> tuple[DictConfig, str, Path, Path]:
     """Создаёт конфигурацию с изолированным временным SQLite-хранилищем MLflow."""
     data_path = tmp_path / "profile_statistics.csv"
@@ -69,6 +70,7 @@ def _prepare_tracking_cfg(
             f"tracking.log_checkpoints={str(log_checkpoints).lower()}",
             f"evaluation.enabled={str(evaluation_enabled).lower()}",
             "evaluation.device=cpu",
+            f"visualization.enabled={str(visualization_enabled).lower()}",
             "loss.weights.mean=1.0",
             f"loss.weights.rms={rms_weight}",
         ]

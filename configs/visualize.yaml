@@ -1,0 +1,11 @@
+defaults:
+  - inference: default
+  - visualization: default
+  - _self_
+
+visualization:
+  checkpoint: best
+
+hydra:
+  job:
+    chdir: false

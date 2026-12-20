@@ -1,0 +1,31 @@
+enabled: true
+checkpoint: best
+dpi: 200
+formats: [png]
+log_artifacts: true
+
+plot_history: true
+plot_profiles: true
+plot_validation: true
+plot_fields: true
+plot_custom_profile: true
+
+profiles:
+  n_points: 300
+
+validation:
+  n_points: 300
+
+fields:
+  n_h: 500
+  n_x: 300
+  batch_size: 20000
+  h_min_mm: 2.0
+  h_max_mm: 240.0
+
+custom_profile:
+  re: 5500
+  h_mm: 75.0
+  n_points: 300
+  x_D_min: null
+  x_D_max: null

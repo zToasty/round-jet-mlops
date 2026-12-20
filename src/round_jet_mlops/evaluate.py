@@ -31,7 +31,7 @@ class EvaluationResult:
     output_dir: Path
 
 
-def _regression_metrics(
+def compute_regression_metrics(
     y_true: np.ndarray,
     y_pred: np.ndarray,
 ) -> dict[str, float]:
@@ -90,7 +90,7 @@ def compute_detailed_metrics(predictions: pd.DataFrame) -> pd.DataFrame:
         for component in COMPONENTS:
             y_true = group[_true_column(group, component)].to_numpy(dtype=float)
             y_pred = group[f"{component}_pred"].to_numpy(dtype=float)
-            metrics = _regression_metrics(y_true, y_pred)
+            metrics = compute_regression_metrics(y_true, y_pred)
             rows.append(
                 {
                     "split": split,
@@ -116,7 +116,7 @@ def compute_metrics_summary(predictions: pd.DataFrame) -> pd.DataFrame:
         for component in COMPONENTS:
             y_true = split_subset[_true_column(split_subset, component)].to_numpy(dtype=float)
             y_pred = split_subset[f"{component}_pred"].to_numpy(dtype=float)
-            metrics = _regression_metrics(y_true, y_pred)
+            metrics = compute_regression_metrics(y_true, y_pred)
             rows.append(
                 {
                     "split": split,

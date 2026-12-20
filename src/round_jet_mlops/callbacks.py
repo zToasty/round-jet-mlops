@@ -66,6 +66,8 @@ class HistoryCheckpointCallback(Callback):
         log_checkpoints: bool = True,
         evaluation_enabled: bool = False,
         evaluation_device: str = "auto",
+        visualization_enabled: bool = False,
+        visualization_cfg: Mapping[str, Any] | None = None,
     ) -> None:
         super().__init__()
 
@@ -90,6 +92,9 @@ class HistoryCheckpointCallback(Callback):
         self.evaluation_enabled = evaluation_enabled
         self.evaluation_device = evaluation_device
         self.evaluation_metrics: dict[str, float] | None = None
+        self.visualization_enabled = visualization_enabled
+        self.visualization_cfg = dict(visualization_cfg) if visualization_cfg is not None else None
+        self.figure_paths: list[Path] = []
 
         self.history_path = self.run_dir / "training_history.csv"
         self.best_path = self.run_dir / "best.ckpt"
@@ -278,6 +283,35 @@ class HistoryCheckpointCallback(Callback):
                     for artifact_path in artifact_paths:
                         if artifact_path.is_file():
                             client.log_artifact(run_id, str(artifact_path))
+
+        if self.visualization_enabled:
+            from round_jet_mlops.visualize import generate_visualizations
+
+            viz_cfg = dict(self.visualization_cfg or {})
+            self.figure_paths = generate_visualizations(
+                run_dir=self.run_dir,
+                checkpoint=str(viz_cfg.get("checkpoint", "best")),
+                device=self.evaluation_device,
+                visualization_cfg=viz_cfg,
+            )
+
+            if (
+                logger is not None
+                and bool(viz_cfg.get("log_artifacts", True))
+                and self.figure_paths
+            ):
+                run_id = logger.run_id
+                client = logger.experiment
+                if run_id is not None:
+                    for figure_path in self.figure_paths:
+                        if not figure_path.is_file():
+                            continue
+                        relative_parent = figure_path.parent.relative_to(self.run_dir).as_posix()
+                        client.log_artifact(
+                            run_id,
+                            str(figure_path),
+                            artifact_path=relative_parent,
+                        )
 
         if logger is not None:
             self._log_summary(logger, step)
