@@ -1,2 +1,1 @@
-def main() -> None:
-    print("Hello from round-jet-mlops!")
+"""MLOps pipeline for free round-jet velocity profile reconstruction with MultiTaskMLP."""
