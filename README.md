@@ -1,5 +1,5 @@
 # round-jet-mlops
-MLOps pipeline for reconstructing round free jet velocity profiles from PIV measurements with PyTorch Lightning and MLflow.
+MLOps pipeline for reconstructing mean velocity components (U, V) and root-mean-square fluctuations (RMSU, RMSV) profiles of a free round jet from LDA (Laser Doppler Anemometry) measurements using MultiTaskMLP, PyTorch Lightning and MLflow.
 
 ## Setup
 

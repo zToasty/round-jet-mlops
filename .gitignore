@@ -221,3 +221,38 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Project: experimental data (version datasets with DVC; keep .dvc metadata tracked)
+data/**/*.csv
+data/**/*.parquet
+data/**/*.xlsx
+data/**/*.xls
+data/**/*.xlsm
+
+# Model checkpoints and Lightning artifacts
+checkpoints/
+lightning_logs/
+*.ckpt
+*.pt
+*.pth
+
+# Local MLflow artifacts and backend database
+mlruns/
+mlartifacts/
+mlflow.db
+mlflow.db-journal
+mlflow.db-wal
+mlflow.db-shm
+
+# Hydra run outputs
+outputs/
+multirun/
+
+# Temporary training results
+runs/
+tmp/
+
+# Development tool caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
