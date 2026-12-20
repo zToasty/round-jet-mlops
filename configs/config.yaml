@@ -1,0 +1,17 @@
+defaults:
+  - model: multitask
+  - data: round_jet
+  - loss: normalized
+  - training: default
+  - _self_
+
+experiment_name: multitask_jet
+
+hydra:
+  run:
+    dir: outputs/${now:%Y-%m-%d_%H-%M-%S}_${experiment_name}
+  sweep:
+    dir: outputs/${now:%Y-%m-%d_%H-%M-%S}_${experiment_name}
+    subdir: ${hydra.job.num}
+  job:
+    chdir: false

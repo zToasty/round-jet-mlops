@@ -1,0 +1,14 @@
+seed: 42
+
+learning_rate: 0.001
+n_steps: 20000
+optimizer: adam
+
+dtype: float64
+device: cpu
+
+log_every: 100
+
+save_best: true
+save_last: true
+monitor: total

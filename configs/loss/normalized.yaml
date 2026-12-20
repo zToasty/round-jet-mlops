@@ -1,0 +1,5 @@
+normalization: variance
+
+weights:
+  mean: 1.0
+  rms: 1.0

@@ -1,0 +1,10 @@
+dataset_path: data/processed/1jet/profile_statistics.csv
+
+reynolds: [5500, 11000]
+
+train_h_mm: [2, 20, 50, 150, 200, 240]
+val_h_mm: [10, 100]
+
+diameter_mm: 9.5
+velocity_scale: 10.0
+re_ref: 5500

@@ -1,0 +1,10 @@
+input_dims: [16, 64]
+residual_dims: [64, 64]
+head_dims: [32]
+
+activation: tanh
+use_residual: true
+use_separate_heads: true
+
+predict_mean: true
+predict_rms: true
