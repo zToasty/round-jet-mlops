@@ -2480,7 +2480,6 @@ dependencies = [
     { name = "mlflow" },
     { name = "numpy" },
     { name = "pandas" },
-    { name = "pyarrow" },
     { name = "tqdm" },
 ]
 
@@ -2509,7 +2508,6 @@ requires-dist = [
     { name = "mlflow", specifier = ">=3.0" },
     { name = "numpy", specifier = ">=2.0" },
     { name = "pandas", specifier = ">=2.0" },
-    { name = "pyarrow", specifier = ">=26.0.1" },
     { name = "torch", marker = "extra == 'cpu'", specifier = "==2.15.0", index = "https://download.pytorch.org/whl/cpu", conflict = { package = "round-jet-mlops", extra = "cpu" } },
     { name = "torch", marker = "extra == 'gpu'", specifier = "==2.15.0", index = "https://download.pytorch.org/whl/cu134", conflict = { package = "round-jet-mlops", extra = "gpu" } },
     { name = "tqdm", specifier = ">=4.70.1" },

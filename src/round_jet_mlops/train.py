@@ -73,7 +73,7 @@ def run_training(
         dtype=str(cfg.training.dtype),
         optimizer=str(cfg.training.optimizer),
         learning_rate=float(cfg.training.learning_rate),
-        weight_decay=float(cfg.training.get("weight_decay", 0.01)),
+        weight_decay=float(cfg.training.weight_decay),
     )
 
     run_dir.mkdir(parents=True, exist_ok=True)

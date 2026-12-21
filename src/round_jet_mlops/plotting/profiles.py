@@ -353,10 +353,9 @@ def plot_custom_profile(
     """Строит 2×2 профили модели для произвольного сечения без experimental точек."""
     setup_style()
 
-    if experimental_df is None:
-        experimental_df = load_data(data_cfg)
-
     if x_D_min is None or x_D_max is None:
+        if experimental_df is None:
+            experimental_df = load_data(data_cfg)
         left_default, right_default = interpolate_train_bounds(
             experimental_df,
             data_cfg,

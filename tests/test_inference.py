@@ -11,7 +11,7 @@ import torch
 from hydra import compose, initialize_config_dir
 from omegaconf import DictConfig
 
-from round_jet_mlops.data import normalize_inputs
+from round_jet_mlops.data import DatasetDownloadError, normalize_inputs
 from round_jet_mlops.evaluate import (
     compare_checkpoint_metrics,
     compute_detailed_metrics,
@@ -28,6 +28,7 @@ from round_jet_mlops.predict import (
     predict_experimental_dataset,
     predict_grid,
     resolve_checkpoint_path,
+    run_inference,
     warn_out_of_training_range,
 )
 from round_jet_mlops.train import run_training
@@ -361,3 +362,84 @@ def test_evaluate_best_and_last_checkpoints(
     assert single_comparison is None
     assert not (tmp_path / "single_eval" / "best").exists()
     assert (tmp_path / "single_eval" / "last" / "metrics.csv").is_file()
+
+
+def test_grid_and_csv_inference_do_not_require_experimental_dataset(
+    sample_df: pd.DataFrame,
+    tmp_path: Path,
+) -> None:
+    """Проверяет, что режимы grid/csv работают без исходного CSV и без DVC."""
+    run_dir, _ = _train_small_run(tmp_path, sample_df)
+    dataset_path = tmp_path / "profile_statistics.csv"
+    dataset_path.unlink()
+    assert not dataset_path.exists()
+
+    with initialize_config_dir(version_base=None, config_dir=str(CONFIG_DIR)):
+        grid_cfg: DictConfig = compose(
+            config_name="predict",
+            overrides=[
+                "inference.mode=grid",
+                "inference.checkpoint=best",
+                "inference.device=cpu",
+                "inference.grid.re=5500",
+                "inference.grid.h_mm=[75]",
+                "inference.grid.x_D_min=-1.0",
+                "inference.grid.x_D_max=1.0",
+                "inference.grid.n_points=4",
+            ],
+        )
+    grid_cfg.inference.run_dir = str(run_dir)
+    grid_cfg.inference.output_dir = str(tmp_path / "grid_out")
+    grid_predictions, grid_output = run_inference(grid_cfg)
+    assert len(grid_predictions) == 4
+    assert grid_output.is_file()
+
+    csv_path = tmp_path / "points.csv"
+    pd.DataFrame(
+        {
+            "Re": [5500, 11000],
+            "h_mm": [75, 75],
+            "x_D": [0.0, 0.0],
+        }
+    ).to_csv(csv_path, index=False)
+    with initialize_config_dir(version_base=None, config_dir=str(CONFIG_DIR)):
+        csv_cfg: DictConfig = compose(
+            config_name="predict",
+            overrides=[
+                "inference.mode=csv",
+                "inference.checkpoint=best",
+                "inference.device=cpu",
+            ],
+        )
+    csv_cfg.inference.run_dir = str(run_dir)
+    csv_cfg.inference.csv_path = str(csv_path)
+    csv_cfg.inference.output_dir = str(tmp_path / "csv_out")
+    csv_predictions, csv_output = run_inference(csv_cfg)
+    assert len(csv_predictions) == 2
+    assert csv_output.is_file()
+    assert not dataset_path.exists()
+
+
+def test_dataset_inference_requires_or_restores_experimental_dataset(
+    sample_df: pd.DataFrame,
+    tmp_path: Path,
+) -> None:
+    """Проверяет, что режим dataset обращается к восстановлению датасета."""
+    run_dir, _ = _train_small_run(tmp_path, sample_df)
+    dataset_path = tmp_path / "profile_statistics.csv"
+    dataset_path.unlink()
+
+    with initialize_config_dir(version_base=None, config_dir=str(CONFIG_DIR)):
+        cfg: DictConfig = compose(
+            config_name="predict",
+            overrides=[
+                "inference.mode=dataset",
+                "inference.checkpoint=best",
+                "inference.device=cpu",
+            ],
+        )
+    cfg.inference.run_dir = str(run_dir)
+    cfg.inference.output_dir = str(tmp_path / "dataset_out")
+
+    with pytest.raises(DatasetDownloadError):
+        run_inference(cfg)

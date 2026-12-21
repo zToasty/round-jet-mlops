@@ -248,3 +248,33 @@ def test_visualization_disabled_and_auto_mlflow_artifacts(
     assert "predictions.csv" not in artifacts
     assert not any("profile_statistics" in name for name in artifacts)
     assert plt.get_fignums() == []
+
+
+def test_history_only_visualization_does_not_require_dataset(
+    sample_df: pd.DataFrame,
+    tmp_path: Path,
+) -> None:
+    """Проверяет, что график истории строится без исходного CSV и DVC."""
+    run_dir = _train_small_checkpoint(tmp_path, sample_df)
+    dataset_path = tmp_path / "profile_statistics.csv"
+    dataset_path.unlink()
+    assert not dataset_path.exists()
+
+    figure_paths = generate_visualizations(
+        run_dir=run_dir,
+        checkpoint="best",
+        device="cpu",
+        visualization_cfg={
+            "formats": ["png"],
+            "dpi": 150,
+            "plot_history": True,
+            "plot_profiles": False,
+            "plot_validation": False,
+            "plot_fields": False,
+            "plot_custom_profile": False,
+        },
+    )
+
+    assert {path.name for path in figure_paths} == {"training_history.png"}
+    assert figure_paths[0].is_file()
+    assert not dataset_path.exists()

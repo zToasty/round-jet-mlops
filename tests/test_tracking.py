@@ -1,8 +1,17 @@
 """Тесты интеграции MLflow Tracking с обучением."""
 
 import hashlib
+import os
 import platform
+import socket
+import subprocess
+import sys
+import time
+import urllib.request
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
+from urllib.parse import unquote, urlparse
 
 import lightning.pytorch as pl
 import numpy as np
@@ -14,7 +23,11 @@ from lightning.pytorch import Callback
 from mlflow.tracking import MlflowClient
 from omegaconf import DictConfig
 
-from round_jet_mlops.tracking import build_auto_run_name, resolve_tracking_uri
+from round_jet_mlops.tracking import (
+    build_auto_run_name,
+    create_mlflow_logger,
+    resolve_tracking_uri,
+)
 from round_jet_mlops.train import run_training
 
 CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
@@ -402,6 +415,202 @@ def test_mlflow_artifact_flags_respected(
     assert client.list_artifacts(runs[0].info.run_id) == []
     assert (run_dir / "best.ckpt").is_file()
     assert (run_dir / "last.ckpt").is_file()
+
+
+def _find_free_port() -> int:
+    """Возвращает свободный локальный TCP-порт для временного сервера."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _terminate_process_tree(process: subprocess.Popen[bytes]) -> None:
+    """Останавливает процесс MLflow Server вместе с дочерними процессами."""
+    if process.poll() is None:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                capture_output=True,
+                check=False,
+            )
+        else:
+            process.terminate()
+    try:
+        process.wait(timeout=10.0)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5.0)
+
+
+@contextmanager
+def _run_local_mlflow_server(tmp_path: Path) -> Iterator[tuple[str, Path]]:
+    """Запускает изолированный MLflow Server с временной БД и артефактами."""
+    server_root = tmp_path / "mlflow_server"
+    server_root.mkdir()
+    db_path = server_root / "mlflow.db"
+    artifacts_dir = tmp_path / "server_artifacts"
+    artifacts_dir.mkdir()
+    port = _find_free_port()
+    server_uri = f"http://127.0.0.1:{port}"
+    log_path = server_root / "server.log"
+    backend_uri = f"sqlite:///{db_path.as_posix()}"
+
+    env = os.environ.copy()
+    env["MLFLOW_DISABLE_AGENT_HINT"] = "1"
+    command = [
+        sys.executable,
+        "-m",
+        "mlflow",
+        "server",
+        "--backend-store-uri",
+        backend_uri,
+        "--default-artifact-root",
+        artifacts_dir.as_uri(),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(port),
+        "--workers",
+        "1",
+    ]
+
+    with log_path.open("w", encoding="utf-8") as log_file:
+        process = subprocess.Popen(
+            command,
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+            cwd=tmp_path,
+            env=env,
+        )
+        try:
+            deadline = time.monotonic() + 30.0
+            last_error: Exception | None = None
+            while time.monotonic() < deadline:
+                if process.poll() is not None:
+                    log_file.flush()
+                    raise RuntimeError(
+                        "MLflow server exited before startup:\n"
+                        f"{log_path.read_text(encoding='utf-8')}"
+                    )
+                try:
+                    with urllib.request.urlopen(f"{server_uri}/health", timeout=1.0) as response:
+                        if response.status == 200:
+                            break
+                except Exception as exc:  # noqa: BLE001
+                    last_error = exc
+                time.sleep(0.2)
+            else:
+                log_file.flush()
+                raise RuntimeError(
+                    f"MLflow server did not start ({last_error}):\n"
+                    f"{log_path.read_text(encoding='utf-8')}"
+                )
+
+            yield server_uri, artifacts_dir
+        finally:
+            _terminate_process_tree(process)
+
+
+def _local_artifact_path(artifact_location: str) -> Path:
+    """Преобразует file:// URI сервера MLflow в локальный путь для проверки."""
+    parsed = urlparse(artifact_location)
+    if parsed.scheme == "file":
+        raw_path = unquote(parsed.path)
+        if os.name == "nt" and raw_path.startswith("/"):
+            raw_path = raw_path[1:]
+        return Path(raw_path).resolve()
+    return Path(artifact_location).resolve()
+
+
+def test_server_tracking_config_and_http_uri(tmp_path: Path) -> None:
+    """Проверяет конфигурацию tracking=server и отсутствие локального пути артефактов."""
+    with initialize_config_dir(version_base=None, config_dir=str(CONFIG_DIR)):
+        cfg = compose(config_name="config", overrides=["tracking=server"])
+
+    assert cfg.tracking.enabled is True
+    assert cfg.tracking.tracking_uri == "http://127.0.0.1:8080"
+    assert cfg.tracking.experiment_name == "round-jet-multitask"
+
+    resolved_uri, artifact_location = resolve_tracking_uri(
+        str(cfg.tracking.tracking_uri),
+        project_root=tmp_path,
+    )
+    assert resolved_uri == "http://127.0.0.1:8080"
+    assert artifact_location is None
+    assert not (tmp_path / "mlruns").exists()
+
+
+def test_server_tracking_can_be_disabled() -> None:
+    """Проверяет, что tracking=server поддерживает tracking.enabled=false."""
+    cfg = _compose_cfg(overrides=["tracking=server", "tracking.enabled=false"])
+
+    assert cfg.tracking.enabled is False
+    assert cfg.tracking.tracking_uri == "http://127.0.0.1:8080"
+    assert create_mlflow_logger(cfg) is None
+
+
+def test_mlflow_server_tracking_end_to_end(
+    sample_df: pd.DataFrame,
+    tmp_path: Path,
+) -> None:
+    """Проверяет обучение в серверном режиме на временном MLflow Server."""
+    with _run_local_mlflow_server(tmp_path) as (server_uri, server_artifacts):
+        data_path = tmp_path / "profile_statistics.csv"
+        sample_df.to_csv(data_path, index=False)
+        cfg = _compose_cfg(
+            overrides=[
+                "tracking=server",
+                "training.n_steps=2",
+                "training.log_every=100",
+                "tracking.run_name=server_run",
+                "evaluation.enabled=false",
+                "visualization.enabled=false",
+            ]
+        )
+        cfg.data.dataset_path = str(data_path)
+        cfg.tracking.tracking_uri = server_uri
+        run_dir = tmp_path / "server_run_dir"
+
+        run_training(cfg, run_dir)
+
+        assert not (run_dir / "mlruns").exists()
+        assert not any(run_dir.rglob("mlflow.db"))
+
+        client = MlflowClient(server_uri)
+        experiment = client.get_experiment_by_name(EXPERIMENT_NAME)
+        assert experiment is not None
+        artifact_path = _local_artifact_path(experiment.artifact_location)
+        assert server_artifacts.resolve() in artifact_path.parents
+        assert run_dir.resolve() not in artifact_path.parents
+
+        runs = client.search_runs(experiment_ids=[experiment.experiment_id])
+        assert len(runs) == 1
+        run = runs[0]
+        run_id = run.info.run_id
+        assert run.info.status == "FINISHED"
+        assert run.data.tags["mlflow.runName"] == "server_run"
+        assert run.data.params["model.class"] == "MultiTaskJetMLP"
+        assert (
+            run.data.params["dataset.sha256"] == hashlib.sha256(data_path.read_bytes()).hexdigest()
+        )
+        assert "git.commit" in run.data.params
+        assert run.data.params["tracking.tracking_uri"] == server_uri
+
+        artifact_names = {artifact.path for artifact in client.list_artifacts(run_id)}
+        assert artifact_names == {
+            "config.yaml",
+            "training_history.csv",
+            "model_architecture.txt",
+            "best.ckpt",
+            "last.ckpt",
+        }
+        assert not any("profile_statistics" in name for name in artifact_names)
+
+        download_dir = tmp_path / "server_downloaded"
+        config_artifact = Path(client.download_artifacts(run_id, "config.yaml", download_dir))
+        config_text = config_artifact.read_text(encoding="utf-8")
+        assert "n_steps: 2" in config_text
+        assert "${" not in config_text
 
 
 class _FailingCallback(Callback):

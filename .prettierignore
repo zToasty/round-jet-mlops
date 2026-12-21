@@ -1,0 +1,18 @@
+# Lock file
+uv.lock
+
+# DVC metadata and local DVC internals
+.dvc/
+*.dvc
+data/
+
+# Generated artifacts and run outputs
+outputs/
+multirun/
+mlruns/
+plots/*/
+
+# Tool caches and environment
+.venv/
+.pytest_cache/
+.ruff_cache/

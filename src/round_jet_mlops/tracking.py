@@ -3,6 +3,7 @@
 import hashlib
 import platform
 import subprocess
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -61,7 +62,9 @@ def resolve_tracking_uri(
 
     Returns:
         Разрешённый tracking URI и абсолютный путь для артефактов
-        эксперимента (или ``None`` для не-SQLite хранилища).
+        эксперимента (или ``None`` для не-SQLite хранилища, в том числе
+        для удалённого HTTP/HTTPS-сервера MLflow, чтобы не передавать
+        серверу клиентский локальный путь).
     """
 
     if raw_uri.startswith(SQLITE_PREFIX):
@@ -204,6 +207,17 @@ def build_auto_run_name(cfg: DictConfig) -> str:
     return f"{activation}_rms{rms_label}_seed{seed}"
 
 
+def _ensure_mlflow_stdout_compatibility() -> None:
+    """Отключает печать URL MLflow, если кодировка stdout не поддерживает emoji."""
+    encoding = getattr(sys.stdout, "encoding", None) or "utf-8"
+    try:
+        "🏃".encode(encoding)
+    except (LookupError, UnicodeEncodeError):
+        from mlflow.environment_variables import MLFLOW_SUPPRESS_PRINTING_URL_TO_STDOUT
+
+        MLFLOW_SUPPRESS_PRINTING_URL_TO_STDOUT.set(True)
+
+
 def create_mlflow_logger(
     cfg: DictConfig,
     default_run_name: str | None = None,
@@ -212,6 +226,7 @@ def create_mlflow_logger(
     if not bool(cfg.tracking.enabled):
         return None
 
+    _ensure_mlflow_stdout_compatibility()
     tracking_uri, artifact_location = resolve_tracking_uri(str(cfg.tracking.tracking_uri))
     configured_run_name = cfg.tracking.get("run_name")
     if configured_run_name not in (None, ""):

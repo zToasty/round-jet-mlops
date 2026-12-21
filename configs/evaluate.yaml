@@ -6,5 +6,7 @@ inference:
   checkpoint: both
 
 hydra:
+  run:
+    dir: plots/${now:%Y-%m-%d_%H-%M-%S_%f}_evaluate
   job:
     chdir: false

@@ -60,8 +60,18 @@ def generate_visualizations(
     formats = tuple(str(fmt) for fmt in config.get("formats", ["png"]))
     dpi = int(config.get("dpi", 200))
     figures_root = run_path / "figures"
-    experimental_df = load_data(data_cfg)
     saved_paths: list[Path] = []
+
+    plot_profiles_enabled = bool(config.get("plot_profiles", True))
+    plot_validation_enabled = bool(config.get("plot_validation", True))
+    plot_fields_enabled = bool(config.get("plot_fields", True))
+    plot_custom_enabled = bool(config.get("plot_custom_profile", True))
+
+    experimental_df = (
+        load_data(data_cfg)
+        if plot_profiles_enabled or plot_validation_enabled or plot_fields_enabled
+        else None
+    )
 
     if bool(config.get("plot_history", True)):
         saved_paths.extend(
@@ -73,7 +83,9 @@ def generate_visualizations(
             )
         )
 
-    if bool(config.get("plot_profiles", True)):
+    if plot_profiles_enabled:
+        if experimental_df is None:
+            raise RuntimeError("Experimental data is required for profile plotting")
         profiles_cfg = config.get("profiles", {}) or {}
         saved_paths.extend(
             plot_profiles(
@@ -87,7 +99,9 @@ def generate_visualizations(
             )
         )
 
-    if bool(config.get("plot_validation", True)):
+    if plot_validation_enabled:
+        if experimental_df is None:
+            raise RuntimeError("Experimental data is required for validation plotting")
         validation_cfg = config.get("validation", {}) or {}
         saved_paths.extend(
             plot_validation_profiles(
@@ -101,7 +115,9 @@ def generate_visualizations(
             )
         )
 
-    if bool(config.get("plot_fields", True)):
+    if plot_fields_enabled:
+        if experimental_df is None:
+            raise RuntimeError("Experimental data is required for field plotting")
         fields_cfg = config.get("fields", {}) or {}
         saved_paths.extend(
             plot_fields(
@@ -119,7 +135,7 @@ def generate_visualizations(
             )
         )
 
-    if bool(config.get("plot_custom_profile", True)):
+    if plot_custom_enabled:
         custom_cfg = config.get("custom_profile", {}) or {}
         saved_paths.extend(
             plot_custom_profile(

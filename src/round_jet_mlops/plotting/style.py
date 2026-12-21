@@ -4,11 +4,8 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import matplotlib
-
-matplotlib.use("Agg")
-
-import matplotlib.pyplot as plt  # noqa: E402
-from matplotlib.figure import Figure  # noqa: E402
+import matplotlib.pyplot as plt
+from matplotlib.figure import Figure
 
 COLORS = {
     "experiment": "#1A1A1A",
@@ -37,8 +34,15 @@ COMPONENT_TITLES = {
 }
 
 
+def _ensure_agg_backend() -> None:
+    """Переключает Matplotlib на неинтерактивный backend Agg."""
+    if matplotlib.get_backend().lower() != "agg":
+        matplotlib.use("Agg", force=True)
+
+
 def setup_style() -> None:
     """Настраивает единый стиль Matplotlib для технических отчётов."""
+    _ensure_agg_backend()
     plt.rcParams.update(
         {
             "font.family": "DejaVu Sans",
@@ -95,6 +99,7 @@ def save_figure(
         Список путей к сохранённым файлам.
     """
 
+    _ensure_agg_backend()
     normalized_formats = [str(fmt).lower().lstrip(".") for fmt in formats]
     if not normalized_formats:
         raise ValueError("At least one figure format must be specified")

@@ -15,9 +15,130 @@ REQUIRED_COLUMNS = {"Re", "h_mm", "x_D", "U", "V", "RMSU", "RMSV"}
 COORDINATE_COLUMNS = ("Re", "h_mm", "x_D")
 TARGET_COLUMNS = ("U", "V", "RMSU", "RMSV")
 
+DATASET_RECOVERY_INSTRUCTIONS = (
+    "Проверьте, что файл датасета доступен локально или указан корректный путь "
+    "через Hydra (data.dataset_path=...) либо inference.dataset_path=... .\n"
+    "Для восстановления из DVC убедитесь, что:\n"
+    "  1) рядом с датасетом есть DVC-метаданные (файл *.dvc);\n"
+    "  2) настроен локальный DVC remote: "
+    "uv run --no-sync dvc remote add --local -d local-storage path/to/dvc-storage;\n"
+    "  3) хранилище доступно: uv run --no-sync dvc status -c;\n"
+    "  4) после настройки повторите команду либо выполните "
+    "uv run --no-sync dvc pull <path-to-dataset>.dvc."
+)
+
+
+class DatasetDownloadError(FileNotFoundError):
+    """Ошибка восстановления отсутствующего датасета через DVC."""
+
+
+def resolve_dataset_path(
+    dataset_path: str | Path,
+    project_root: Path = PROJECT_ROOT,
+) -> Path:
+    """Разрешает путь к датасету относительно корня проекта."""
+    path = Path(dataset_path).expanduser()
+    if not path.is_absolute():
+        path = project_root / path
+    return path.resolve()
+
+
+def download_data(
+    dataset_path: str | Path,
+    project_root: Path = PROJECT_ROOT,
+) -> Path:
+    """Возвращает существующий датасет или восстанавливает его через DVC.
+
+    Если файл уже существует, он не перезаписывается и DVC не вызывается.
+    При отсутствии файла выполняется ``dvc pull`` через Python API DVC для
+    соответствующего ``*.dvc``-файла.
+
+    Args:
+        dataset_path: Путь к CSV-файлу датасета (абсолютный или относительно
+            корня проекта).
+        project_root: Корень DVC-репозитория проекта.
+
+    Returns:
+        Абсолютный путь к существующему файлу датасета.
+
+    Raises:
+        DatasetDownloadError: Если файл отсутствует, DVC-метаданные не найдены,
+            remote не настроен или хранилище недоступно.
+    """
+    root = Path(project_root).resolve()
+    path = resolve_dataset_path(dataset_path, root)
+
+    if path.is_file():
+        return path
+
+    metadata_path = Path(f"{path}.dvc")
+    if not metadata_path.is_file():
+        raise DatasetDownloadError(
+            f"Датасет не найден: {path}. DVC-метаданные также отсутствуют: {metadata_path}.\n"
+            f"{DATASET_RECOVERY_INSTRUCTIONS}"
+        )
+
+    try:
+        from dvc.repo import Repo
+
+        repo = Repo(root_dir=str(root))
+    except Exception as exc:
+        raise DatasetDownloadError(
+            f"Не удалось открыть DVC-репозиторий для восстановления датасета {path}: {exc}\n"
+            f"{DATASET_RECOVERY_INSTRUCTIONS}"
+        ) from exc
+
+    try:
+        core_config = repo.config.get("core", {})
+        remote_configs = repo.config.get("remote", {})
+        default_remote = core_config.get("remote")
+
+        if not remote_configs:
+            raise DatasetDownloadError(
+                f"DVC remote не настроен, поэтому датасет {path} нельзя восстановить.\n"
+                f"{DATASET_RECOVERY_INSTRUCTIONS}"
+            )
+
+        if not default_remote:
+            raise DatasetDownloadError(
+                f"В конфигурации DVC не задан remote по умолчанию (core.remote), "
+                f"поэтому датасет {path} нельзя восстановить.\n"
+                f"{DATASET_RECOVERY_INSTRUCTIONS}"
+            )
+
+        if default_remote not in remote_configs:
+            raise DatasetDownloadError(
+                f"DVC remote '{default_remote}' не найден в конфигурации, "
+                f"поэтому датасет {path} нельзя восстановить.\n"
+                f"{DATASET_RECOVERY_INSTRUCTIONS}"
+            )
+
+        try:
+            repo.pull(targets=[str(metadata_path)])
+        except Exception as exc:
+            raise DatasetDownloadError(
+                f"Не удалось восстановить датасет {path} через DVC из remote "
+                f"'{default_remote}': {exc}\n"
+                f"{DATASET_RECOVERY_INSTRUCTIONS}"
+            ) from exc
+    finally:
+        close_repo = getattr(repo, "close", None)
+        if callable(close_repo):
+            close_repo()
+
+    if not path.is_file():
+        raise DatasetDownloadError(
+            f"После выполнения dvc pull файл датасета не появился: {path}.\n"
+            f"{DATASET_RECOVERY_INSTRUCTIONS}"
+        )
+
+    return path
+
 
 def load_data(cfg: DictConfig) -> pd.DataFrame:
     """Загружает и проверяет экспериментальные данные свободной круглой струи.
+
+    При отсутствии CSV-файла автоматически пытается восстановить его через DVC.
 
     Args:
         cfg: Конфигурация экспериментальных данных.
@@ -26,17 +147,14 @@ def load_data(cfg: DictConfig) -> pd.DataFrame:
         DataFrame с данными для выбранных чисел Рейнольдса.
 
     Raises:
-        FileNotFoundError: Если файл с данными не найден.
+        DatasetDownloadError: Если файл с данными отсутствует и не может быть
+            восстановлен через DVC.
         ValueError: Если отсутствуют обязательные столбцы, заданные режимы,
             обнаружены нечисловые или бесконечные значения, дубликаты координат
             либо отрицательные пульсации.
     """
 
-    path = PROJECT_ROOT / cfg.dataset_path
-
-    if not path.is_file():
-        raise FileNotFoundError(f"Dataset not found: {path}")
-
+    path = download_data(cfg.dataset_path, PROJECT_ROOT)
     df = pd.read_csv(path)
 
     missing_columns = REQUIRED_COLUMNS - set(df.columns)

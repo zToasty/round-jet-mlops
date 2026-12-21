@@ -244,9 +244,13 @@ mlflow.db-journal
 mlflow.db-wal
 mlflow.db-shm
 
-# Hydra run outputs
+# Hydra run outputs (includes per-run plots/ directories; top-level demo images are tracked)
 outputs/
 multirun/
+plots/*/
+plots/*.csv
+plots/*.log
+plots/*.ckpt
 
 # Temporary training results
 runs/
